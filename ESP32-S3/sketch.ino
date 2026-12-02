@@ -65,6 +65,10 @@ static const uint32_t POLL_INTERVAL_MS = 1000;
  * 10 秒是一次很轻的请求，功耗远低于 1 Hz 轮询。 */
 static const uint32_t POLL_IDLE_KEEPALIVE_MS = 10000UL;
 
+/* 手机"活跃"判定窗口：手机最近这么久内有过写入，就认为它在自己驱动轮询，
+ * 本机不再代发实时请求（避免两个主设备同时向 BMS 抢写，打乱一问一答）。 */
+static const uint32_t POLL_PHONE_GRACE_MS = 3000UL;
+
 /* 置 true 表示下一轮循环立刻轮询一次（手机刚接入时用） */
 static volatile bool gPollNow = false;
 
@@ -274,6 +278,88 @@ void transferPending() {
 
     notifyToPhones(local, len);
     gFramesToPhone++;
+  }
+}
+
+/* ==================== 向下（手机→BMS）写透传 ====================
+ *
+ * 这是"只能看电芯电压、看不到参数/日志"的根因所在。
+ *
+ * 官方 App 不是只收 0x11 实时帧：
+ *   - 读参数   = 手机写 0x02 请求  → BMS 回 0x12
+ *   - 读历史日志 = 手机写 0x03 请求 → BMS 回 0x13
+ *   - 读保护计数 = 手机写 0x05 请求 → BMS 回 0x15
+ *   - 读设备信息/握手 = 手机写 0x01 / 0x23 等
+ * 这些请求都来自**手机**。如果本固件只把 BMS 的通知转发上去、却不把手机的写请求
+ * 转发下去，BMS 就永远不会回 0x12/0x13，App 自然只能显示 0x11 里的电压电芯。
+ *
+ * 做法：pTxCh 的写回调只把收到的字节入队（回调在协议栈任务里，不能直接阻塞写），
+ * 主循环再逐帧原样写给 BMS。手机轮询帧不再由固件自己发（避免双主设备抢写）。
+ */
+static const int DS_MAX = 6;
+static uint8_t  dsBuf[DS_MAX][272];
+static uint16_t dsLen[DS_MAX];
+static int dsHead = 0, dsTail = 0, dsCount = 0;
+static portMUX_TYPE dsMux = portMUX_INITIALIZER_UNLOCKED;
+static volatile uint32_t gPhoneWrites = 0;      /* 收到的手机写入计数（诊断用） */
+static volatile uint32_t gDownFrames   = 0;      /* 已转发给 BMS 的写帧数 */
+static volatile uint32_t gLastPhoneMs  = 0;      /* 最近一次手机活动时刻 */
+
+void enqueueDown(const uint8_t* f, size_t n) {
+  if (n == 0) return;
+  if (n > 272) n = 272;
+  portENTER_CRITICAL(&dsMux);
+  if (dsCount == DS_MAX) {                       /* 满：丢最旧 */
+    dsHead = (dsHead + 1) % DS_MAX;
+    dsCount--;
+  }
+  memcpy(dsBuf[dsTail], f, n);
+  dsLen[dsTail] = (uint16_t)n;
+  dsTail = (dsTail + 1) % DS_MAX;
+  dsCount++;
+  portEXIT_CRITICAL(&dsMux);
+}
+
+/* 手机端写回调：只入队 */
+class PhoneWriteCb : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic* c) override {
+    std::string v = c->getValue();
+    if (v.empty()) return;
+    gPhoneWrites++;
+    gLastPhoneMs = millis();
+    /* 记一笔收到的请求功能码，便于串口确认 App 到底发了什么 */
+    const uint8_t* p = (const uint8_t*)v.data();
+    if (v.size() >= 3) {
+      Serial.printf("[Down] 手机写入 %u 字节 fc=0x%02X\n",
+                    (unsigned)v.size(), p[2]);
+    }
+    enqueueDown(p, v.size());
+  }
+};
+
+/* 主循环里调用：把手机写入的字节原样写给 BMS */
+void flushDownLink() {
+  if (!bmsConnected || bmsCh == nullptr) {
+    /* BMS 未连接时清空，避免旧请求在恢复后乱序发出去 */
+    portENTER_CRITICAL(&dsMux);
+    dsCount = 0; dsHead = 0; dsTail = 0;
+    portEXIT_CRITICAL(&dsMux);
+    return;
+  }
+  uint8_t local[272];
+  uint16_t len = 0;
+  for (;;) {
+    portENTER_CRITICAL(&dsMux);
+    if (dsCount == 0) { portEXIT_CRITICAL(&dsMux); break; }
+    len = dsLen[dsHead];
+    memcpy(local, dsBuf[dsHead], len);
+    dsHead = (dsHead + 1) % DS_MAX;
+    dsCount--;
+    portEXIT_CRITICAL(&dsMux);
+
+    bmsCh->writeValue(local, len, true);
+    gDownFrames++;
+    delay(8);                    /* 给 BMS 留出应答时间，避免请求挤在一起 */
   }
 }
 
@@ -492,6 +578,9 @@ void initBle() {
       BLECharacteristic::PROPERTY_WRITE_NR |
       BLECharacteristic::PROPERTY_NOTIFY);
   pTxCh->addDescriptor(new BLE2902());
+  /* 注册写回调：手机发来的任何请求（0x01/0x02/0x03/0x05/0x23/0x51…）都要透传给 BMS,
+   * 否则 App 读不到参数、日志、保护记录。 */
+  pTxCh->setCallbacks(new PhoneWriteCb());
   svc->start();
 
   BLEAdvertising* adv = BLEDevice::getAdvertising();
@@ -742,7 +831,8 @@ function st(){
    +'<br>手机连接：<b>'+j.conn+'</b> / '+j.connMax+' 台'
    +(j.idlePoll?'　<span style="color:#6b7280">（空闲省电：10 秒保活一次）</span>':'')
    +(j.suspended?'<br><span style="color:#b45309">深度休眠中：BMS 链路已断开，手机接入会自动恢复</span>':'')
-   +'<br>收到帧 '+j.framesIn+' · 转发帧 '+j.framesOut+' · 丢弃 '+j.drop;
+   +'<br>收到帧 '+j.framesIn+' · 转发帧 '+j.framesOut+' · 丢弃 '+j.drop
+   +'<br><span style="color:#6b7280">手机请求 '+j.phoneWrites+' 次 · 已转给 BMS '+j.downFrames+' 帧</span>';
   if(!chosen && j.mac) { chosen=j.mac; chosenName=j.bmsName; }
   if(chosen && document.getElementById('sel').textContent==='—')
     document.getElementById('sel').textContent=chosen+(chosenName?' ('+chosenName+')':'');
@@ -1011,6 +1101,8 @@ String statusJson() {
   s += ",\"ledinv\":" + String(cfgLedInvert ? 1 : 0);
   s += ",\"framesIn\":" + String(gFramesFromBms);
   s += ",\"framesOut\":" + String(gFramesToPhone);
+  s += ",\"phoneWrites\":" + String(gPhoneWrites);
+  s += ",\"downFrames\":" + String(gDownFrames);
   s += ",\"drop\":" + String(gDropBytes);
   s += ",\"wifiOn\":" + String(wifiOn ? 1 : 0);
   s += ",\"ssid\":\"" + String(AP_SSID) + "\"";
@@ -1644,6 +1736,9 @@ void loop() {
   /* ---- 转发 BMS 帧给手机 ---- */
   if (bmsConnected) transferPending();
 
+  /* ---- 转发手机请求给 BMS（参数/日志/控制全靠这条）---- */
+  flushDownLink();
+
   /* ---- 手机断开后重启广播（回调里不能 delay）---- */
   if (gNeedRestartAdv) {
     gNeedRestartAdv = false;
@@ -1651,28 +1746,42 @@ void loop() {
     BLEDevice::startAdvertising();
   }
 
-  /* ---- 轮询 BMS：按需 + 保活 ----
-   * 没有手机连接时不必要地每秒问一次，白白耗电、也让 BMS 一直应答。
-   * 但**不能完全停**，原因见下面的保活说明。 */
+  /* ---- 向 BMS 发实时数据请求：只在"没有手机自己发请求"时才由本机代发 ----
+   * 关键改动（原先的失败原因）：
+   *   以前本机固定 1Hz 发 0x01。手机 App 连上后也会发它自己的 0x01，
+   *   于是**同一时刻两条主设备通道在向 BMS 抢写**，BMS 的应答交错，
+   *   App 的"请求→应答"对应关系被打乱，只能靠流式拼帧勉强解出 0x11 的电压电芯，
+   *   而 0x12/0x13 这类一问一答的请求几乎全部错位。
+   *
+   * 现在的策略：
+   *   - 手机最近 POLL_PHONE_GRACE_MS 内有过写入 → 本机**不发**，全权交给 App
+   *   - 手机静默（或没连手机）→ 本机才代发，维持 BMS 不超时断链
+   */
   static uint32_t tPoll = 0;
   static int lastPhoneCount = -1;
 
   int phones = getConnCount();
 
-  /* 手机连接数从 0 变成 >0：立刻补一次，让新连上的手机尽快拿到数据。
-     （官方 App 的探测超时约 8 秒，这里必须在 1 秒内给出第一帧） */
   if (phones > 0 && lastPhoneCount == 0) {
     gPollNow = true;
-    Serial.println("[Poll] 检测到手机接入，立即请求一次 BMS 数据");
+    Serial.println("[Poll] 检测到手机接入，先代发一次实时请求");
   }
   lastPhoneCount = phones;
 
-  /* 有手机：正常 1 Hz；无手机：10 秒一次保活，避免 BMS 因长时间无请求而断开 */
+  bool phoneActive = (phones > 0) &&
+                     (millis() - gLastPhoneMs < POLL_PHONE_GRACE_MS);
+
   uint32_t interval = (phones > 0) ? POLL_INTERVAL_MS : POLL_IDLE_KEEPALIVE_MS;
-  if (gPollNow || (millis() - tPoll >= interval)) {
+  bool due = gPollNow || (millis() - tPoll >= interval);
+
+  if (due && !phoneActive) {
     tPoll = millis();
     gPollNow = false;
     pollBms();
+  } else if (phoneActive) {
+    /* 手机在驱动轮询，本机只更新时间基准，避免手机一停就立刻补发 */
+    tPoll = millis();
+    gPollNow = false;
   }
 
   /* ---- BMS 连接状态机（无上限重连）---- */
