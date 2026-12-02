@@ -320,20 +320,25 @@ void enqueueDown(const uint8_t* f, size_t n) {
   portEXIT_CRITICAL(&dsMux);
 }
 
-/* 手机端写回调：只入队 */
+/* 手机端写回调：只入队
+ * 注意：这个 core 的 BLECharacteristic::getValue() 返回 Arduino 的 String，
+ * 不是 std::string。所以不能用 v.data()/v.size()/v.empty()，
+ * 要用 String 自己的 c_str()/length()。 */
 class PhoneWriteCb : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic* c) override {
-    std::string v = c->getValue();
-    if (v.empty()) return;
+    String v = c->getValue();
+    size_t n = v.length();
+    if (n == 0) return;
+
     gPhoneWrites++;
     gLastPhoneMs = millis();
-    /* 记一笔收到的请求功能码，便于串口确认 App 到底发了什么 */
-    const uint8_t* p = (const uint8_t*)v.data();
-    if (v.size() >= 3) {
+
+    const uint8_t* p = (const uint8_t*)v.c_str();
+    if (n >= 3) {
       Serial.printf("[Down] 手机写入 %u 字节 fc=0x%02X\n",
-                    (unsigned)v.size(), p[2]);
+                    (unsigned)n, p[2]);
     }
-    enqueueDown(p, v.size());
+    enqueueDown(p, n);
   }
 };
 
