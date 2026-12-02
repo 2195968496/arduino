@@ -296,22 +296,31 @@ void transferPending() {
  * 做法：pTxCh 的写回调只把收到的字节入队（回调在协议栈任务里，不能直接阻塞写），
  * 主循环再逐帧原样写给 BMS。手机轮询帧不再由固件自己发（避免双主设备抢写）。
  */
-static const int DS_MAX = 6;
+/* 下行队列容量。
+ * 为什么必须加大：App 读身份区会**连发 5 个请求**（boot 528 / codeKey 576 /
+ * hwVersion 620 / swVersion 636 / packId 262），参数区还有 9 个块，
+ * 每两个之间只隔 120ms。原来只有 6 格且满了丢最旧，
+ * 于是 hwVersion/swVersion 这类靠后的请求会被静默丢弃 → App 超时 → 显示 "--"。
+ * 32 格足够容纳一整轮身份区 + 参数区请求。 */
+static const int DS_MAX = 32;
 static uint8_t  dsBuf[DS_MAX][272];
 static uint16_t dsLen[DS_MAX];
 static int dsHead = 0, dsTail = 0, dsCount = 0;
 static portMUX_TYPE dsMux = portMUX_INITIALIZER_UNLOCKED;
 static volatile uint32_t gPhoneWrites = 0;      /* 收到的手机写入计数（诊断用） */
 static volatile uint32_t gDownFrames   = 0;      /* 已转发给 BMS 的写帧数 */
+static volatile uint32_t gDownDropped  = 0;      /* 队列满被丢弃的帧数（诊断用） */
 static volatile uint32_t gLastPhoneMs  = 0;      /* 最近一次手机活动时刻 */
 
 void enqueueDown(const uint8_t* f, size_t n) {
   if (n == 0) return;
   if (n > 272) n = 272;
   portENTER_CRITICAL(&dsMux);
-  if (dsCount == DS_MAX) {                       /* 满：丢最旧 */
+  if (dsCount == DS_MAX) {
+    /* 极少数情况才会满：丢最旧并计数，方便从状态页看出是否发生过丢弃 */
     dsHead = (dsHead + 1) % DS_MAX;
     dsCount--;
+    gDownDropped++;
   }
   memcpy(dsBuf[dsTail], f, n);
   dsLen[dsTail] = (uint16_t)n;
@@ -351,21 +360,30 @@ void flushDownLink() {
     portEXIT_CRITICAL(&dsMux);
     return;
   }
+
+  /* 节流：App 侧每条命令之间隔 120ms，且它一次只等一个应答（单槽位 awaiting）。
+   * 如果中继把队列里的请求一股脑推给 BMS，BMS 会连发多条应答，
+   * 而 App 只认「当前在等的那个 func+reg」，多余的应答会被丢弃，
+   * 表现为 hwVersion/swVersion 等字段超时显示 "--"。
+   * 这里按不小于 App 的节奏放行，保证一问一答对齐。 */
+  static uint32_t lastDownAt = 0;
+  const uint32_t DOWN_GAP_MS = 120;
+  if (millis() - lastDownAt < DOWN_GAP_MS) return;
+
   uint8_t local[272];
   uint16_t len = 0;
-  for (;;) {
-    portENTER_CRITICAL(&dsMux);
-    if (dsCount == 0) { portEXIT_CRITICAL(&dsMux); break; }
-    len = dsLen[dsHead];
-    memcpy(local, dsBuf[dsHead], len);
-    dsHead = (dsHead + 1) % DS_MAX;
-    dsCount--;
-    portEXIT_CRITICAL(&dsMux);
 
-    bmsCh->writeValue(local, len, true);
-    gDownFrames++;
-    delay(8);                    /* 给 BMS 留出应答时间，避免请求挤在一起 */
-  }
+  portENTER_CRITICAL(&dsMux);
+  if (dsCount == 0) { portEXIT_CRITICAL(&dsMux); return; }
+  len = dsLen[dsHead];
+  memcpy(local, dsBuf[dsHead], len);
+  dsHead = (dsHead + 1) % DS_MAX;
+  dsCount--;
+  portEXIT_CRITICAL(&dsMux);
+
+  bmsCh->writeValue(local, len, true);
+  gDownFrames++;
+  lastDownAt = millis();
 }
 
 void pumpFrames() {
@@ -1108,6 +1126,8 @@ String statusJson() {
   s += ",\"framesOut\":" + String(gFramesToPhone);
   s += ",\"phoneWrites\":" + String(gPhoneWrites);
   s += ",\"downFrames\":" + String(gDownFrames);
+  s += ",\"downDropped\":" + String(gDownDropped);
+  s += ",\"downQueued\":" + String(dsCount);
   s += ",\"drop\":" + String(gDropBytes);
   s += ",\"wifiOn\":" + String(wifiOn ? 1 : 0);
   s += ",\"ssid\":\"" + String(AP_SSID) + "\"";
