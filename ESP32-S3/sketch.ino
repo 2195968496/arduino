@@ -901,9 +901,17 @@ input{flex:1}
 var chosen=""; var chosenName="";
 function st(){
  fetch('/status').then(r=>r.json()).then(j=>{
-  var bms='BMS：'+(j.bmsConnected?'<span class="ok">已连接</span>':'<span class="bad">未连接</span>');
-  document.getElementById('st').innerHTML=
-    bms+'<br>目标：'+(j.bms||'未设置')
+   /* 信号强度：-50 以上绿（优），-70~-50 黄（中），-70 以下红（差） */
+   var rssiHtml = '';
+   if(j.bmsConnected && j.rssi && j.rssi < 0){
+     var color = '#16a34a', label = '优';
+     if(j.rssi <= -70){ color = '#dc2626'; label = '差'; }
+     else if(j.rssi <= -50){ color = '#d97706'; label = '中'; }
+     rssiHtml = '　<span style="color:'+color+';font-weight:600">'+j.rssi+' dBm（'+label+'）</span>';
+   }
+   var bms='BMS：'+(j.bmsConnected?'<span class="ok">已连接</span>'+rssiHtml:'<span class="bad">未连接</span>');
+   document.getElementById('st').innerHTML=
+     bms+'<br>目标：'+(j.bms||'未设置')
    +'<br>中继名：'+j.relay+'　发射功率：'+j.txp+'%（'+j.dbm+'）'
    +'<br>手机连接：<b>'+j.conn+'</b> / '+j.connMax+' 台'
    +(j.idlePoll?'　<span style="color:#6b7280">（空闲省电：10 秒保活一次）</span>':'')
@@ -1071,6 +1079,9 @@ function wifiCtl(a){
 st(); setInterval(st,2000);
 </script></body></html>)HTML";
 
+/* 前置声明：RSSI 相关实现放在文件后部（依赖 setBmsRssi 的 ScanCb 在下面） */
+void setBmsRssi(int rssi);
+
 /* 3.3.4 的实际签名（编译器报错原文给出）：
  *     virtual void onResult(BLEAdvertisedDevice advertisedDevice) = 0;
  *
@@ -1089,6 +1100,11 @@ public:
 
     String addr = String(dev.getAddress().toString().c_str());
     if (addr.length() < 11) return;
+
+    /* 扫到当前目标设备就记下它的 RSSI —— 连接期间刷新信号强度靠这条路径。 */
+    if (bmsConnected && addr.equalsIgnoreCase(cfgBmsMac)) {
+      setBmsRssi(dev.getRSSI());
+    }
 
     String nm = String(dev.getName().c_str());
     bool hasName = (nm.length() > 0);
@@ -1177,6 +1193,8 @@ String statusJson() {
   s += ",\"idlePoll\":" + String(getConnCount() == 0 ? 1 : 0);
   s += ",\"dsleep\":" + String(cfgDeepSleep ? 1 : 0);
   s += ",\"suspended\":" + String(gBmsSuspended ? 1 : 0);
+  /* RSSI：只在已连接且读到过有效值时才给（0 表示暂无） */
+  s += ",\"rssi\":" + String((bmsConnected && gRssiAt > 0) ? gBmsRssi : 0);
   s += ",\"ledoff\":" + String(cfgLedOff ? 1 : 0);
   s += ",\"ledpin\":" + String(cfgLedPin);
   s += ",\"ledinv\":" + String(cfgLedInvert ? 1 : 0);
@@ -1597,6 +1615,70 @@ void loadCfg() {
   }
 }
 
+/* ---------------------------- 连接信号强度 ---------------------------- */
+/* 说明：Arduino BLE 的 BLEClient 不暴露连接 RSSI。
+ * 底层 esp_ble_gap_read_rssi() 的结果只能通过 GAP 回调返回，
+ * 而注册自有 GAP 回调会**覆盖 Arduino 的 GAP 回调 → 直接破坏扫描功能**。
+ * 所以这里不用它，改为"已连接时定期做一次极短扫描，从广播里取该设备的 RSSI"。
+ * 这样不会破坏任何现有功能，代价是每 20 秒有约 1.2 秒的短扫描。 */
+static volatile int      gBmsRssi    = 0;    /* 最近一次 RSSI（dBm，负数） */
+static volatile uint32_t gRssiAt     = 0;    /* 最近更新时间，0=还没读到过 */
+static uint32_t          gRssiPollAt = 0;    /* 上次刷新的时刻 */
+
+/* 供 ScanCb 在扫到目标设备时直接写入（连接前后都能用） */
+void setBmsRssi(int rssi) {
+  if (rssi < 0 && rssi >= -127) {
+    gBmsRssi = rssi;
+    gRssiAt  = millis();
+  }
+}
+
+/* 刷新信号强度（仅当有人在看网页时）。
+ *
+ * 为什么加这个门控：信号强度只在 Web 界面显示，没人打开后台时刷新毫无意义，
+ * 却要占用 1.2 秒射频做扫描。所以只有满足以下条件才刷新：
+ *   - WiFi 热点处于开启状态
+ *   - 至少有一台设备连着热点（说明可能有人正在看后台）
+ *
+ * 频率 15 秒一次。断开热点后不再刷新，省电。 */
+void rssiTick() {
+  if (!bmsConnected) { gRssiAt = 0; return; }
+
+  /* 没人看网页 → 不刷新 */
+  if (!wifiOn || WiFi.softAPgetStationNum() == 0) return;
+
+  uint32_t now = millis();
+  if (now - gRssiPollAt < 15000) return;
+  gRssiPollAt = now;
+
+  /* 记住旧值：这一轮没扫到就保留上次的读数，不要清零 */
+  int oldRssi = gBmsRssi;
+  uint32_t oldAt = gRssiAt;
+
+  BLEDevice::stopAdvertising();
+  delay(60);
+
+  BLEScan* sc = BLEDevice::getScan();
+  sc->setAdvertisedDeviceCallbacks(new ScanCb(), true);
+  sc->setActiveScan(false);        /* 被动扫描即可，只需要 RSSI */
+  sc->setInterval(100);
+  sc->setWindow(99);
+  sc->setDuplicateFilter(true);    /* 这一轮只为取 RSSI，允许去重以省电 */
+  sc->start(1, false);
+  uint32_t t0 = millis();
+  while (sc->isScanning() && millis() - t0 < 2500) delay(20);
+  sc->stop();
+  sc->clearResults();
+
+  BLEDevice::startAdvertising();
+
+  /* 没扫到就恢复旧值，避免界面信号忽然消失 */
+  if (gRssiAt == oldAt) {
+    gBmsRssi = oldRssi;
+    gRssiAt  = oldAt;
+  }
+}
+
 /* ====================== BMS 自动连接状态机（无上限重连） ====================== */
 /*
  * 状态：
@@ -1614,6 +1696,8 @@ void loadCfg() {
 
 static uint32_t gConnOkAt = 0;      /* 连上时刻，用于判断"连上就断" */
 static int      gScanHits = 0;      /* 扫描轮次计数，仅日志用 */
+
+/* RSSI 变量与 setBmsRssi/rssiTick 已在前方定义，这里不再重复 */
 
 /* 连接成功后调用：更新 LRU、复位退避 */
 static void onBmsConnected(const String& mac, const String& name) {
@@ -1637,6 +1721,13 @@ static uint32_t backoffMs(int attempt) {
 void bmsConnTick() {
   /* 深度休眠期间不做任何重连尝试 */
   if (gBmsSuspended) return;
+
+  /* 【关键】没有任何已选目标时，不扫描、不重连。
+   * 需求：未选择目标前保持静止，避免开机就无限扫描耗电。
+   * 用户保存过一次目标后（gBmsCount > 0），才进入循环搜索。 */
+  if (gBmsCount == 0 || cfgBmsMac.length() != 17) {
+    return;
+  }
 
   /* 已连接：只监控是否还活着 */
   if (bmsConnected) return;
@@ -1892,6 +1983,7 @@ void loop() {
   /* ---- BMS 连接状态机（无上限重连）---- */
   deepSleepTick();     /* 先判定是否该休眠/唤醒 */
   bmsConnTick();
+  rssiTick();          /* 已连接时定期刷新信号强度 */
 
   delay(2);
 }
