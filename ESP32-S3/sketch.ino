@@ -243,15 +243,20 @@ static uint8_t rxbuf[1024];
 static size_t  rxlen = 0;
 
 /* 待转发队列：BLE 通知回调跑在协议栈任务里，**不能**在里面 delay，
- * 否则阻塞 BT 栈可能触发断连。回调只负责组帧+入队，主循环负责发送。 */
-static const int PEND_MAX = 4;
-static uint8_t pendBuf[PEND_MAX][256];
+ * 否则阻塞 BT 栈可能触发断连。回调只负责组帧+入队，主循环负责发送。
+ *
+ * 缓冲必须 >= 组合帧最大长度：
+ *   第1段 8+192 = 200 字节，第2段 4+192+2 = 198 字节，加 AA55 → 约 400 字节。
+ * 原来只有 256，组合帧会被截断，手机端拆帧失败 → 参数/版本读不到。 */
+static const int PEND_MAX = 6;
+static const size_t PEND_SLOT = 512;
+static uint8_t pendBuf[PEND_MAX][PEND_SLOT];
 static uint16_t pendLen[PEND_MAX];
 static int pendHead = 0, pendTail = 0, pendCount = 0;
 static portMUX_TYPE pendMux = portMUX_INITIALIZER_UNLOCKED;
 
 void enqueueFrame(const uint8_t* f, size_t n) {
-  if (n > 256) n = 256;
+  if (n > PEND_SLOT) n = PEND_SLOT;
   portENTER_CRITICAL(&pendMux);
   if (pendCount == PEND_MAX) {          /* 队列满：丢最旧，保最新 */
     pendHead = (pendHead + 1) % PEND_MAX;
@@ -265,7 +270,7 @@ void enqueueFrame(const uint8_t* f, size_t n) {
 }
 
 void transferPending() {
-  uint8_t local[256];
+  static uint8_t local[PEND_SLOT];      /* 组合帧可达 ~400 字节，不能再用 256 */
   uint16_t len = 0;
   for (;;) {
     portENTER_CRITICAL(&pendMux);
@@ -386,8 +391,21 @@ void flushDownLink() {
   lastDownAt = millis();
 }
 
+/* ============================== 解帧 ==============================
+ * 关键：必须支持**组合帧**（docs/03 §3.3）。
+ *
+ * 蚂蚁 BMS 读参数/版本（0x02→0x12）时经常一次返回两段：
+ *   第 1 段：7E A1 12 reg len data CRC        ← 有帧头，但**没有 AA55**
+ *   第 2 段：      功能码2 reg2 len2 data2 CRC2 AA55   ← 无帧头，AA55 只在最末
+ *
+ * 旧实现第 1 段 CRC 通过后立刻检查 AA55，但那里其实是第 2 段的功能码，
+ * 于是判定"校验失败"→滑动 1 字节→整条报文被丢弃。
+ * 结果：0x11 实时帧（单段）能过，0x12 参数/版本帧（组合帧）全丢，
+ * 表现为"只能看电压电芯，读不到硬件/Boot 版本"。
+ */
 void pumpFrames() {
   while (rxlen > 0) {
+    /* 找帧头 7E */
     if (rxbuf[0] != 0x7E) {
       size_t k = 1;
       while (k < rxlen && rxbuf[k] != 0x7E) k++;
@@ -396,29 +414,65 @@ void pumpFrames() {
       rxlen -= k;
       continue;
     }
-    if (rxlen < 6) return;
+    if (rxlen < 6) return;                       /* 头都不全 */
 
-    uint8_t fc = rxbuf[2];
+    uint8_t fc   = rxbuf[2];
     bool isShort = (fc < 0x10);
     size_t dlen  = isShort ? 0 : rxbuf[5];
-    size_t body  = 8 + dlen;                       /* 6 头 + dlen 数据 + 2 CRC */
+    size_t body  = 8 + dlen;                     /* 第1段：6头 + 数据 + 2CRC */
 
-    if (rxlen < body + 2) return;
+    if (rxlen < body) return;                    /* 第1段未收齐 */
 
-    uint16_t expect = crc16Modbus(rxbuf + 1, 5 + dlen);
-    uint16_t got = (uint16_t)rxbuf[body - 2] | ((uint16_t)rxbuf[body - 1] << 8);
-    if (expect != got || rxbuf[body] != 0xAA || rxbuf[body + 1] != 0x55) {
+    /* --- 校验第 1 段 CRC（覆盖 地址..最后一个数据字节）--- */
+    uint16_t expect1 = crc16Modbus(rxbuf + 1, 5 + dlen);
+    uint16_t got1 = (uint16_t)rxbuf[body - 2] | ((uint16_t)rxbuf[body - 1] << 8);
+    if (expect1 != got1) {
       gDropBytes++;
       memmove(rxbuf, rxbuf + 1, rxlen - 1);
       rxlen--;
       continue;
     }
 
-    gFramesFromBms++;
-    enqueueFrame(rxbuf, body + 2);
+    /* 第 1 段 CRC 正确。接下来有两种情况：
+     *   A. 紧跟 AA 55           → 单段帧，整条结束
+     *   B. 紧跟第 2 段（无帧头） → 组合帧，需要再校验第 2 段
+     */
+    if (rxlen < body + 2) return;                /* 还判断不出结尾，等 */
 
-    memmove(rxbuf, rxbuf + body + 2, rxlen - (body + 2));
-    rxlen -= (body + 2);
+    if (rxbuf[body] == 0xAA && rxbuf[body + 1] == 0x55) {
+      /* --- 情况 A：单段帧 --- */
+      gFramesFromBms++;
+      enqueueFrame(rxbuf, body + 2);
+      memmove(rxbuf, rxbuf + body + 2, rxlen - (body + 2));
+      rxlen -= (body + 2);
+      continue;
+    }
+
+    /* --- 情况 B：组合帧，第 2 段从 body 开始：功能码 reg(2) len data CRC(2) --- */
+    if (rxlen < body + 4) return;                /* 段2 头不全 */
+    size_t dlen2  = rxbuf[body + 3];             /* 段2 长度字段在第4字节 */
+    size_t total2 = 4 + dlen2 + 2;               /* 功能码+reg2+len+data+CRC2 */
+    size_t whole  = body + total2 + 2;           /* 再加末尾 AA55 */
+
+    if (rxlen < whole) return;                   /* 整条未收齐，继续等 */
+
+    uint16_t expect2 = crc16Modbus(rxbuf + body, 4 + dlen2);
+    uint16_t got2 = (uint16_t)rxbuf[body + 4 + dlen2] |
+                    ((uint16_t)rxbuf[body + 5 + dlen2] << 8);
+
+    if (expect2 != got2 || rxbuf[whole - 2] != 0xAA || rxbuf[whole - 1] != 0x55) {
+      /* 段2 校验失败：只丢第 1 段，保留后续重新同步的机会 */
+      gDropBytes += body;
+      memmove(rxbuf, rxbuf + body, rxlen - body);
+      rxlen -= body;
+      continue;
+    }
+
+    /* 两段 CRC 都通过：**整条原样转发**（手机端 App 自己会拆组合帧） */
+    gFramesFromBms++;
+    enqueueFrame(rxbuf, whole);
+    memmove(rxbuf, rxbuf + whole, rxlen - whole);
+    rxlen -= whole;
   }
 }
 
