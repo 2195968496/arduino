@@ -137,6 +137,13 @@ bool wifiOn = false;
 bool wifiIdleCounting = false;
 uint32_t wifiIdleStart = 0;
 
+/* ---------------------------- 信号强度状态 ----------------------------
+ * 必须定义在 statusJson() 之前（它要用这些值拼 JSON），
+ * 否则会报 "gRssiAt / gBmsRssi 在此作用域未声明"。 */
+static volatile int      gBmsRssi    = 0;    /* 最近一次 RSSI（dBm，负数） */
+static volatile uint32_t gRssiAt     = 0;    /* 最近更新时间，0=还没读到过 */
+static uint32_t          gRssiPollAt = 0;    /* 上次刷新的时刻 */
+
 /* ---------------------------- 连接计数 ---------------------------- */
 /* 不再自己维护 conn_id 列表：既然发送走 notify()（库内部遍历所有 peer），
  * 连接数直接问 BLEServer 即可，避免自维护状态与协议栈不一致。 */
@@ -1620,10 +1627,7 @@ void loadCfg() {
  * 底层 esp_ble_gap_read_rssi() 的结果只能通过 GAP 回调返回，
  * 而注册自有 GAP 回调会**覆盖 Arduino 的 GAP 回调 → 直接破坏扫描功能**。
  * 所以这里不用它，改为"已连接时定期做一次极短扫描，从广播里取该设备的 RSSI"。
- * 这样不会破坏任何现有功能，代价是每 20 秒有约 1.2 秒的短扫描。 */
-static volatile int      gBmsRssi    = 0;    /* 最近一次 RSSI（dBm，负数） */
-static volatile uint32_t gRssiAt     = 0;    /* 最近更新时间，0=还没读到过 */
-static uint32_t          gRssiPollAt = 0;    /* 上次刷新的时刻 */
+ * 变量 gBmsRssi / gRssiAt / gRssiPollAt 已在文件前部定义（statusJson 要用）。 */
 
 /* 供 ScanCb 在扫到目标设备时直接写入（连接前后都能用） */
 void setBmsRssi(int rssi) {
