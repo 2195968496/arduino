@@ -1094,7 +1094,11 @@ public:
     bool hasName = (nm.length() > 0);
 
     String up = nm; up.toUpperCase();
-    bool isAnt = hasName && (up.startsWith("ANT") || up.indexOf("ANT") >= 0);
+    /* 只认"以 ANT 开头"或"ANT@..."格式。
+     * 原来用 indexOf("ANT")>=0，任何位置含 ANT 都算，
+     * 会让无关设备也标成绿色 ANT，掩盖了真正没名字的情况。 */
+    bool isAnt = hasName && (up.startsWith("ANT") || up.startsWith("ANT@") ||
+                             up.indexOf("ANT@") >= 0);
 
     /* 去重 + 【合并名字】
      * 同一设备会被回调两次：先 ADV_IND（常无名字），后 SCAN_RSP（名字在这里）。
@@ -1285,17 +1289,25 @@ void handleScan() {
   /* 用本机缓存的名称回填。
    * 对应 Android 的 result.device.name —— 系统蓝牙栈会缓存设备名，
    * 所以官方 App 即使广播里没有名字，也能显示上次连过的名字。
-   * 我们这边等价物就是 NVS 里的 gBmsList（连上时记下的名字）。 */
+   *
+   * 注意：只回填**真实名字**。旧版曾把占位符 "(无名称)"/"BMS" 存进 NVS，
+   * 回填时又当成真名，导致界面永远显示占位符、同时被标成绿色 ANT。 */
   for (int i = 0; i < gScanCount; i++) {
     if (gScanList[i].hasName) continue;
     for (int k = 0; k < gBmsCount; k++) {
-      if (gBmsList[k].mac == gScanList[i].addr && gBmsList[k].name.length() > 0) {
-        gScanList[i].name    = gBmsList[k].name;
-        gScanList[i].hasName = true;
-        gScanList[i].cached  = true;
-        gScanList[i].isAnt   = true;
-        break;
+      if (gBmsList[k].mac != gScanList[i].addr) continue;
+      String cachedName = gBmsList[k].name;
+      cachedName.trim();
+      if (cachedName.length() == 0 ||
+          cachedName == "(无名称)" || cachedName == "BMS" || cachedName == "未命名设备") {
+        break;                                     /* 缓存里也是占位符，跳过 */
       }
+      gScanList[i].name    = cachedName;
+      gScanList[i].hasName = true;
+      gScanList[i].cached  = true;
+      String cu = cachedName; cu.toUpperCase();
+      gScanList[i].isAnt = (cu.startsWith("ANT") || cu.indexOf("ANT@") >= 0);
+      break;
     }
   }
 
@@ -1486,19 +1498,33 @@ void initWifi() {
 /* 把一台设备写入表头（已存在则提到最前），并落盘 */
 void bmsRemember(const String& mac, const String& name) {
   if (mac.length() != 17) return;
+
+  /* 过滤占位名：不要把 "(无名称)" / 空串存进 NVS。
+   * 一旦存进去，后续扫描的"缓存回填"会把这个占位符当成真名，
+   * 于是永远显示 (无名称)，而且 isAnt 被误判 → 只显示绿色 ANT 没有名字。 */
+  String realName = name;
+  realName.trim();
+  if (realName.length() == 0 ||
+      realName == "(无名称)" || realName == "BMS" || realName == "未命名设备") {
+    realName = "";                     /* 记为"未知名字"，保留已有旧名不覆盖 */
+  }
+
   /* 先移除同地址旧项 */
   for (int i = 0; i < gBmsCount; i++) {
     if (gBmsList[i].mac == mac) {
+      /* 本次没拿到真名 → 保留原来记住的名字，不要被空值覆盖 */
+      if (realName.length() == 0) realName = gBmsList[i].name;
       for (int j = i; j < gBmsCount - 1; j++) gBmsList[j] = gBmsList[j + 1];
       gBmsCount--;
       break;
     }
   }
+
   /* 插到最前（若已满，丢掉最后一个） */
   int n = (gBmsCount < CFG_MAX) ? gBmsCount : CFG_MAX - 1;
   for (int j = n; j > 0; j--) gBmsList[j] = gBmsList[j - 1];
   gBmsList[0].mac  = mac;
-  gBmsList[0].name = (name.length() > 0) ? name : String("BMS");
+  gBmsList[0].name = realName;         /* 允许为空：表示"还没拿到名字" */
   gBmsCount = n + 1;
 
   /* 持久化：mac0/name0 是最新，依次写入 */
