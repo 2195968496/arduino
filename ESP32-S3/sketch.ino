@@ -12,10 +12,13 @@
  *                     -> 手机官方 App 直连本机即可看到数据，无需改动 App。
  *    3. WiFi AP     : 热点 Ant-Bms / 12345678，**开机即开**，
  *                     浏览器打开 192.168.4.1 进入后台。
- *    4. 自动休眠    : 连续 3 分钟没有设备连到本机 WiFi，自动关闭 WiFi。
+ *    4. 自动关闭 WiFi: 连续 3 分钟没有设备连到本机 WiFi，自动关闭 WiFi。
  *                     按 BOOT 键(GPIO0)可重新开启。
  *    5. Web 后台    : 扫描附近 ANT 设备、选择要中继的 BMS、设置中继 BLE 名称、
  *                     设置蓝牙发射功率(20/40/60/80/100%)、保存到 NVS。
+ *
+ *  重要：已移除蓝牙链路的省电功能。ESP32 一旦连上 BMS，就会保持连接
+ *        并持续 1 秒一次轮询，除非信号消失才会由状态机自动重连。
  *
  *  关键设计（为什么能直接转发）：
  *    BMS 发出的通知已经是标准 ANT 帧：
@@ -58,13 +61,6 @@ static const size_t NOTIFY_CHUNK = 20;
 /* 读实时数据的轮询帧长度字段（0xBE=190，与已验证的 BMS_Screen 一致） */
 static const uint8_t POLL_REQ_LEN = 0xBE;
 static const uint32_t POLL_INTERVAL_MS = 1000;
-
-/* 空闲保活间隔：没有手机连接时，也要每隔这么久问一次 BMS。
- * 为什么不能完全停：部分 BMS 在长时间收不到请求后会主动断开链路，
- * 那样等手机连上来时要重新建链（2~4 秒），官方 App 的探测窗口可能因此超时。
- * 10 秒是一次很轻的请求，功耗远低于 1 Hz 轮询。 */
-static const uint32_t POLL_IDLE_KEEPALIVE_MS = 10000UL;
-
 /* 手机"活跃"判定窗口：手机最近这么久内有过写入，就认为它在自己驱动轮询，
  * 本机不再代发实时请求（避免两个主设备同时向 BMS 抢写，打乱一问一答）。 */
 static const uint32_t POLL_PHONE_GRACE_MS = 3000UL;
@@ -72,12 +68,10 @@ static const uint32_t POLL_PHONE_GRACE_MS = 3000UL;
 /* 置 true 表示下一轮循环立刻轮询一次（手机刚接入时用） */
 static volatile bool gPollNow = false;
 
-/* 深度休眠：无手机连接持续一段时间后，直接断开与 BMS 的链路以省电。
- * 代价是手机接入后要重新建链（约 2~4 秒）才有数据。默认关闭。 */
-static const uint32_t DEEP_IDLE_MS = 300000UL;   /* 空闲 5 分钟后断开 */
-bool     cfgDeepSleep   = false;                 /* 用户开关，存 NVS */
-bool     gBmsSuspended  = false;                 /* true = 已因深度休眠而断开，暂停自动重连 */
-uint32_t gIdleSince     = 0;                     /* 无手机连接的起始时刻，0 表示未开始计时 */
+/* 说明：已移除省电逻辑（深度休眠/空闲降频轮询）。
+ * 没有手机连接时也始终按 POLL_INTERVAL_MS(1 秒) 轮询 BMS，
+ * 保证 ESP32 与 BMS 的链路不会因为长时间无请求而被 BMS 主动断开。 */
+
 
 /* ---------------------------- 板载 LED 控制 ---------------------------- */
 /* ESP32-S3 开发板的板载灯常见两种：
@@ -627,8 +621,6 @@ class PhoneServerCb : public BLEServerCallbacks {
   void onConnect(BLEServer* s) override {
     (void)s;
     gPollNow = true;                 /* 有手机接入：下一轮立刻向 BMS 要一次数据 */
-    gBmsSuspended = false;           /* 若处于深度休眠，立刻解除，让状态机去重连 */
-    gIdleSince = 0;
     /* 关键：某些 core 在建立连接后会停止广播，导致第二台手机搜不到本机。
        这里每次接入都要求主循环重启一次广播，保证后续设备仍可被发现。 */
     gNeedRestartAdv = true;
@@ -849,21 +841,7 @@ input{flex:1}
 </div>
 
 <div class="card">
-  <h2>4. 省电</h2>
-  <div class="row">
-    <label style="display:flex;gap:8px;align-items:center;font-size:14px">
-      <input type="checkbox" id="dsleep" style="flex:0 0 auto;width:18px;height:18px">
-      <span>深度休眠：无手机连接满 5 分钟后断开 BMS 链路</span>
-    </label>
-  </div>
-  <div class="mut">
-    开启后省电更明显，但手机重新连接时需要 2–4 秒重建链路才有数据。<br>
-    关闭时仍会保持低频保活（每 10 秒问一次），不会断开。
-  </div>
-</div>
-
-<div class="card">
-  <h2>5. 板载 LED</h2>
+  <h2>4. 板载 LED</h2>
   <div class="row">
     <label style="display:flex;gap:8px;align-items:center;font-size:14px">
       <input type="checkbox" id="ledoff" style="flex:0 0 auto;width:18px;height:18px">
@@ -887,7 +865,7 @@ input{flex:1}
 </div>
 
 <div class="card">
-  <h2>6. 保存配置</h2>
+  <h2>5. 保存配置</h2>
   <div class="row">
     <button onclick="doSave()">保存配置</button>
   </div>
@@ -921,8 +899,6 @@ function st(){
      bms+'<br>目标：'+(j.bms||'未设置')
    +'<br>中继名：'+j.relay+'　发射功率：'+j.txp+'%（'+j.dbm+'）'
    +'<br>手机连接：<b>'+j.conn+'</b> / '+j.connMax+' 台'
-   +(j.idlePoll?'　<span style="color:#6b7280">（空闲省电：10 秒保活一次）</span>':'')
-   +(j.suspended?'<br><span style="color:#b45309">深度休眠中：BMS 链路已断开，手机接入会自动恢复</span>':'')
    +'<br>收到帧 '+j.framesIn+' · 转发帧 '+j.framesOut+' · 丢弃 '+j.drop
    +'<br><span style="color:#6b7280">手机请求 '+j.phoneWrites+' 次 · 已转给 BMS '+j.downFrames+' 帧</span>';
   if(!chosen && j.mac) { chosen=j.mac; chosenName=j.bmsName; }
@@ -932,8 +908,6 @@ function st(){
   if(!ri.value) ri.value=j.relay;
   var tp=document.getElementById('txp');
   if(!tp.dataset.touched) tp.value=String(j.txp);
-  var ds=document.getElementById('dsleep');
-  if(!ds.dataset.touched) ds.checked = (j.dsleep==1);
   var lo=document.getElementById('ledoff');
   if(!lo.dataset.touched) lo.checked = (j.ledoff==1);
   var li=document.getElementById('ledinv');
@@ -1045,9 +1019,8 @@ function doSave(){
  fd.append('mac',chosen);
  fd.append('name',chosenName);
  fd.append('relay',document.getElementById('relay').value);
- fd.append('txp',document.getElementById('txp').value);
- fd.append('dsleep',document.getElementById('dsleep').checked?'1':'0');
- fd.append('ledoff',document.getElementById('ledoff').checked?'1':'0');
+  fd.append('txp',document.getElementById('txp').value);
+  fd.append('ledoff',document.getElementById('ledoff').checked?'1':'0');
  fd.append('ledinv',document.getElementById('ledinv').checked?'1':'0');
  fd.append('ledpin',document.getElementById('ledpin').value);
  document.getElementById('ledoff').dataset.touched='1';
@@ -1196,10 +1169,6 @@ String statusJson() {
   s += ",\"txp\":" + String(cfgTxPercent);
   s += ",\"dbm\":\"" + String(percentToDbmText(cfgTxPercent)) + "\"";
   s += ",\"conn\":" + String(getConnCount()) + ",\"connMax\":" + String(MAX_CONN);
-  /* idlePoll=1 表示当前无手机连接，处于低频保活状态（10 秒一次） */
-  s += ",\"idlePoll\":" + String(getConnCount() == 0 ? 1 : 0);
-  s += ",\"dsleep\":" + String(cfgDeepSleep ? 1 : 0);
-  s += ",\"suspended\":" + String(gBmsSuspended ? 1 : 0);
   /* RSSI：只在已连接且读到过有效值时才给（0 表示暂无） */
   s += ",\"rssi\":" + String((bmsConnected && gRssiAt > 0) ? gBmsRssi : 0);
   s += ",\"ledoff\":" + String(cfgLedOff ? 1 : 0);
@@ -1364,24 +1333,7 @@ void handleSave() {
   String relay = server.arg("relay");
   String name  = server.arg("name");
   String txp   = server.arg("txp");
-  String dsleep = server.arg("dsleep");
-  mac.trim(); relay.trim(); name.trim(); txp.trim(); dsleep.trim();
-
-  /* 深度休眠开关 */
-  if (dsleep.length() > 0) {
-    bool on = (dsleep == "1");
-    if (on != cfgDeepSleep) {
-      cfgDeepSleep = on;
-      prefs.begin("relay", false);
-      prefs.putBool("dsleep", on);
-      prefs.end();
-      Serial.printf("[Cfg] 深度休眠 %s\n", on ? "开启" : "关闭");
-      if (!on) {
-        gIdleSince = 0;
-        if (gBmsSuspended) bmsResume("用户关闭深度休眠");
-      }
-    }
-  }
+  mac.trim(); relay.trim(); name.trim(); txp.trim();
 
   /* LED 控制 */
   String ledoff = server.arg("ledoff");
@@ -1456,8 +1408,6 @@ void handleSave() {
     gAttempt   = 0;
     gConnState = BC_IDLE;
     gNextTryAt = millis() + 300;      /* 300ms 后立即开始连新目标 */
-    gBmsSuspended = false;            /* 换目标时解除深度休眠，否则不会去连 */
-    gIdleSince = 0;
   }
 
   server.send(200, "text/plain; charset=utf-8", "已保存，正在应用配置");
@@ -1604,7 +1554,6 @@ void loadCfg() {
   cfgBmsName   = gBmsCount > 0 ? gBmsList[0].name : String("");
   cfgRelayName = prefs.getString("rname", "ANT-RELAY");
   cfgTxPercent = prefs.getUChar("txp", 80);
-  cfgDeepSleep = prefs.getBool("dsleep", false);
   cfgLedPin    = prefs.getUChar("ledpin", 48);
   cfgLedOff    = prefs.getBool("ledoff", false);
   cfgLedInvert = prefs.getBool("ledinv", false);
@@ -1723,9 +1672,6 @@ static uint32_t backoffMs(int attempt) {
 
 /* 主循环里调用，非阻塞推进状态机 */
 void bmsConnTick() {
-  /* 深度休眠期间不做任何重连尝试 */
-  if (gBmsSuspended) return;
-
   /* 【关键】没有任何已选目标时，不扫描、不重连。
    * 需求：未选择目标前保持静止，避免开机就无限扫描耗电。
    * 用户保存过一次目标后（gBmsCount > 0），才进入循环搜索。 */
@@ -1832,56 +1778,6 @@ void bmsConnTick() {
   gNextTryAt = now + backoffMs(gAttempt);
 }
 
-/* ====================== 深度休眠：挂起 / 唤醒 ====================== */
-void bmsSuspend() {
-  if (gBmsSuspended) return;
-  Serial.println("[Sleep] 空闲超时，断开 BMS 链路以省电");
-  if (bmsClient != nullptr && bmsConnected) bmsClient->disconnect();
-  bmsConnected = false;
-  bmsCh = nullptr;
-  rxlen = 0;
-  gBmsSuspended = true;
-}
-
-void bmsResume(const char* why) {
-  if (!gBmsSuspended) return;
-  Serial.printf("[Sleep] 唤醒（%s），准备重新连接 BMS\n", why);
-  gBmsSuspended = false;
-  gTryIndex  = 0;
-  gAttempt   = 0;
-  gConnState = BC_IDLE;
-  gNextTryAt = millis();          /* 立刻开始连接 */
-}
-
-/* 深度休眠状态机：在主循环里推进 */
-void deepSleepTick() {
-  int phones = getConnCount();
-
-  /* 开关关闭：确保处于唤醒态 */
-  if (!cfgDeepSleep) {
-    gIdleSince = 0;
-    if (gBmsSuspended) bmsResume("深度休眠已关闭");
-    return;
-  }
-
-  if (phones > 0) {
-    gIdleSince = 0;                            /* 有手机，重置空闲计时 */
-    if (gBmsSuspended) bmsResume("检测到手机接入");
-    return;
-  }
-
-  /* 无手机：开始计时 */
-  if (gIdleSince == 0) {
-    gIdleSince = millis();
-    return;
-  }
-  if (gIdleSince == 0xFFFFFFFFUL) gIdleSince = 1;   /* 极小概率的哨兵冲突保护 */
-
-  if (!gBmsSuspended && bmsConnected && (millis() - gIdleSince >= DEEP_IDLE_MS)) {
-    bmsSuspend();
-  }
-}
-
 /* ================================ setup ================================ */
 void setup() {
   Serial.begin(115200);
@@ -1971,7 +1867,9 @@ void loop() {
   bool phoneActive = (phones > 0) &&
                      (millis() - gLastPhoneMs < POLL_PHONE_GRACE_MS);
 
-  uint32_t interval = (phones > 0) ? POLL_INTERVAL_MS : POLL_IDLE_KEEPALIVE_MS;
+  /* 已移除省电降频：无论有没有手机连接，都固定 1 秒轮询一次 BMS，
+   * 保证 BMS 不会因长时间收不到请求而主动断开链路。 */
+  uint32_t interval = POLL_INTERVAL_MS;
   bool due = gPollNow || (millis() - tPoll >= interval);
 
   if (due && !phoneActive) {
@@ -1985,7 +1883,6 @@ void loop() {
   }
 
   /* ---- BMS 连接状态机（无上限重连）---- */
-  deepSleepTick();     /* 先判定是否该休眠/唤醒 */
   bmsConnTick();
   rssiTick();          /* 已连接时定期刷新信号强度 */
 
