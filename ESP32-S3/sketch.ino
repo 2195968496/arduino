@@ -724,6 +724,13 @@ static volatile int gScanRawCount = 0;  /* 收到的广播回调总数（含重�
 static volatile bool gScanning   = false;
 static volatile bool gScanDone   = true;  /* 扫描是否已结束 */
 
+/* 是否把 ScanCb 收到的设备写进 gScanList。
+ * 只有"给用户看的扫描"（handleScan）和"找目标地址的扫描"（bmsConnTick）才置 true；
+ * rssiTick() 的 1 秒被动短扫只用来取 RSSI，必须置 false ——
+ * 否则它每 15 秒往扫描表里塞一堆 "(无名称)" 的记录，
+ * 会把 SCAN_MAX(40) 的名额占满/污染，表现为"扫描后全是无名称"。 */
+static volatile bool gScanCollect = false;
+
 /* 连接状态机状态常量。
  * 必须用 #define 且放在最前面：handleSave() 在 bmsConnTick() 之前就引用了
  * BC_IDLE，宏没有「前向声明」这回事，定义晚于使用就会报
@@ -886,14 +893,14 @@ input{flex:1}
 var chosen=""; var chosenName="";
 function st(){
  fetch('/status').then(r=>r.json()).then(j=>{
-   /* 信号强度：-50 以上绿（优），-70~-50 黄（中），-70 以下红（差） */
-   var rssiHtml = '';
-   if(j.bmsConnected && j.rssi && j.rssi < 0){
-     var color = '#16a34a', label = '优';
-     if(j.rssi <= -70){ color = '#dc2626'; label = '差'; }
-     else if(j.rssi <= -50){ color = '#d97706'; label = '中'; }
-     rssiHtml = '　<span style="color:'+color+';font-weight:600">'+j.rssi+' dBm（'+label+'）</span>';
-   }
+    /* 信号强度：只两档 —— 优（≥-70，绿）/ 差（<-70，红） */
+    var rssiHtml = '';
+    if(j.bmsConnected && j.rssi && j.rssi < 0){
+      var good  = (j.rssi >= -70);
+      var color = good ? '#16a34a' : '#dc2626';
+      var label = good ? '优' : '差';
+      rssiHtml = '　<span style="color:'+color+';font-weight:600">'+j.rssi+' dBm（'+label+'）</span>';
+    }
    var bms='BMS：'+(j.bmsConnected?'<span class="ok">已连接</span>'+rssiHtml:'<span class="bad">未连接</span>');
    document.getElementById('st').innerHTML=
      bms+'<br>目标：'+(j.bms||'未设置')
@@ -1086,6 +1093,9 @@ public:
       setBmsRssi(dev.getRSSI());
     }
 
+    /* rssiTick() 的短扫只服务 RSSI：到这里就结束，不要污染扫描表。 */
+    if (!gScanCollect) return;
+
     String nm = String(dev.getName().c_str());
     bool hasName = (nm.length() > 0);
 
@@ -1204,6 +1214,7 @@ void handleScan() {
   /* 清空上一轮结果 */
   gScanCount = 0;
   gScanRawCount = 0;
+  gScanCollect = true;            /* 本次扫描的记录要进扫描表 */
 
   BLEScan* sc = BLEDevice::getScan();
   /* 第二个参数 wantDuplicates **必须为 true**。
@@ -1237,6 +1248,16 @@ void handleScan() {
     bmsConnected = false;
     bmsCh = nullptr;
     delay(300);
+    /* 【关键】等到协议栈真的断开。
+     * 新版 BLE 库（NimBLE）的扫描回调里有一条：
+     *   if (client != nullptr && client->isConnected()) return;   // 已连接设备不产生扫描事件
+     * 若这里只是 disconnect() 就往下走，协议栈还没走完断开流程，
+     * 整个扫描期间 BMS 的广播都会被直接丢掉 —— 列表里既没有地址，
+     * 更收不到带名字的 SCAN_RSP，表现就是"扫不到/扫到也是无名称"。 */
+    uint32_t td0 = millis();
+    while (bmsClient != nullptr && bmsClient->isConnected() && millis() - td0 < 2000) {
+      delay(50);
+    }
   }
 
   /* 阻塞扫描：分两轮、每轮 7 秒，结果合并到同一张表。
@@ -1264,6 +1285,7 @@ void handleScan() {
 
   gScanning = false;
   gScanDone = true;
+  gScanCollect = false;           /* 扫描结束，后面的短扫不再写扫描表 */
 
   Serial.printf("[Scan] 结束：广播回调 %d 次，去重后 %d 台\n",
                 gScanRawCount, gScanCount);
@@ -1608,6 +1630,9 @@ void rssiTick() {
   int oldRssi = gBmsRssi;
   uint32_t oldAt = gRssiAt;
 
+  /* 这一轮只为取 RSSI：绝不能往扫描表里写记录（否则把"无名称"灌满 SCAN_MAX） */
+  gScanCollect = false;
+
   BLEDevice::stopAdvertising();
   delay(60);
 
@@ -1733,6 +1758,7 @@ void bmsConnTick() {
 
   gScanCount = 0;
   gScanRawCount = 0;
+  gScanCollect = true;                  /* 这一轮的扫描结果要用来找目标地址 */
   BLEScan* sc = BLEDevice::getScan();
   sc->setAdvertisedDeviceCallbacks(new ScanCb(), true);   /* true：允许重复上报，才能收到带名字的 SCAN_RSP */
   sc->setActiveScan(true);
@@ -1744,6 +1770,7 @@ void bmsConnTick() {
   while (sc->isScanning() && millis() - t0 < 6000) delay(30);
   sc->stop();
   sc->clearResults();
+  gScanCollect = false;
   BLEDevice::startAdvertising();
 
   /* 在扫到的设备里找表内地址 */
